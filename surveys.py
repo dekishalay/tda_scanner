@@ -2518,6 +2518,28 @@ def _babamul_flatten(prv_candidates, prv_nondetections, fp_hists):
             'isdiffpos': None})
     return rows
 
+def _babamul_rows_to_lc(rows):
+    """Flattened Photometry row-dicts (see _babamul_flatten) -> the
+    normalized per-array dict {'mjd', 'mag', 'magerr', 'limmag', 'isdet',
+    'isneg', 'filt'} every renderer draws from (isneg = detection with
+    isdiffpos == False, i.e. a negative-flux/subtraction-artifact point).
+    None if there are no rows."""
+    if not rows:
+        return None
+    isdet = np.array([not r['lim'] for r in rows], dtype=bool)
+    mag = np.array([np.nan if r['mag'] is None else r['mag']
+        for r in rows], dtype=float)
+    return {
+        'mjd': np.array([r['mjd'] for r in rows], dtype=float),
+        'mag': np.where(isdet, mag, np.nan),
+        'magerr': np.array([np.nan if r['magerr'] is None else r['magerr']
+            for r in rows], dtype=float),
+        'limmag': np.where(isdet, np.nan, mag),
+        'isdet': isdet,
+        'isneg': np.array([r['isdiffpos'] is False for r in rows], dtype=bool),
+        'filt': np.array([_normalize_band(r['band']) for r in rows]),
+    }
+
 def babamul_get_lightcurve(ext_survey, name):
     """Fetch a ZTF or LSST light curve for `name` from Babamul.
 
@@ -2537,22 +2559,7 @@ def babamul_get_lightcurve(ext_survey, name):
         phot = get_photometry(ext_survey.upper(), name)
         rows = _babamul_flatten(phot.prv_candidates, phot.prv_nondetections,
             phot.fp_hists)
-        if not rows:
-            lc = None
-        else:
-            isdet = np.array([not r['lim'] for r in rows], dtype=bool)
-            mag = np.array([np.nan if r['mag'] is None else r['mag']
-                for r in rows], dtype=float)
-            lc = {
-                'mjd': np.array([r['mjd'] for r in rows], dtype=float),
-                'mag': np.where(isdet, mag, np.nan),
-                'magerr': np.array([np.nan if r['magerr'] is None else r['magerr']
-                    for r in rows], dtype=float),
-                'limmag': np.where(isdet, np.nan, mag),
-                'isdet': isdet,
-                'isneg': np.array([r['isdiffpos'] is False for r in rows], dtype=bool),
-                'filt': np.array([_normalize_band(r['band']) for r in rows]),
-            }
+        lc = _babamul_rows_to_lc(rows)
     except BabamulError as e:
         logging.getLogger(__name__).warning('babamul %s/%s failed: %s',
             ext_survey, name, e)
@@ -2562,6 +2569,41 @@ def babamul_get_lightcurve(ext_survey, name):
     with _BABAMUL_LOCK:
         _BABAMUL_CACHE[key] = (now, lc)
     return lc
+
+def babamul_lightcurves_from_object(obj, primary_survey):
+    """Both `obj`'s own photometry AND any Babamul-crossmatched counterpart
+    survey's photometry, from a SINGLE already-fetched alert object -- no
+    extra API call, no re-xmatching on our end. Babamul attaches the
+    crossmatched counterpart directly on the alert as obj.survey_matches.ztf
+    / .lsst (a full prv_candidates/fp_hists bundle for that survey), which
+    babamul_get_lightcurve/get_photometry never look at.
+
+    primary_survey: 'ztf' | 'lsst' -- whichever survey `obj` itself came
+    from (e.g. lsst_get_object's LsstAlert -> 'lsst', with any matched ZTF
+    counterpart surfaced via obj.survey_matches.ztf).
+
+    Returns [(survey, name, lc), ...] -- same shape as the WTPX crossmatch
+    panel's `ext` list, so _plot_ext_photometry draws both the same way.
+    """
+    out = []
+    lc = _babamul_rows_to_lc(_babamul_flatten(
+        getattr(obj, 'prv_candidates', None) or [],
+        getattr(obj, 'prv_nondetections', None) or [],
+        getattr(obj, 'fp_hists', None) or []))
+    if lc is not None and len(lc['mjd']):
+        out.append((primary_survey, obj.objectId, lc))
+
+    other_survey = 'ztf' if primary_survey == 'lsst' else 'lsst'
+    matches = getattr(obj, 'survey_matches', None)
+    match = getattr(matches, other_survey, None) if matches is not None else None
+    if match is not None:
+        mlc = _babamul_rows_to_lc(_babamul_flatten(
+            getattr(match, 'prv_candidates', None) or [],
+            getattr(match, 'prv_nondetections', None) or [],   # LSST matches lack this
+            getattr(match, 'fp_hists', None) or []))
+        if mlc is not None and len(mlc['mjd']):
+            out.append((other_survey, match.objectId, mlc))
+    return out
 
 # Colors per (survey, filter); marker distinguishes survey on the plot
 # (ZTF = circles, LSST = squares). LSST ugrizy scheme: g=green, r=red,
@@ -2573,6 +2615,38 @@ EXT_BAND_COLORS = {
     ('lsst', 'i'): 'orange', ('lsst', 'z'): 'brown', ('lsst', 'y'): 'purple',
 }
 EXT_MARKERS = {'ztf': 'o', 'lsst': 's'}
+
+def _plot_ext_photometry(ax, ext):
+    """Draw a [(survey, name, lc), ...] list (babamul_get_lightcurve /
+    babamul_lightcurves_from_object) onto `ax`: marker by survey (ZTF=circle,
+    LSST=square, EXT_MARKERS), color by (survey, band) (EXT_BAND_COLORS),
+    isdiffpos==False detections as a cross, upper limits as faded open
+    triangles. Shared by the WTPX crossmatch panel and the LSST tab's panel
+    so a fix to one (e.g. the isdiffpos/band-normalization bugs already hit
+    once) doesn't have to be re-applied by hand in the other."""
+    for s, nm, elc in ext:
+        mk = EXT_MARKERS[s]
+        isneg = elc.get('isneg', np.zeros(len(elc['mjd']), dtype=bool))
+        for f in np.unique(elc['filt']):
+            sel = (elc['filt'] == f)
+            col = EXT_BAND_COLORS.get((s, str(f)), 'k')
+            det = sel & elc['isdet']
+            lim = sel & ~elc['isdet'] & np.isfinite(elc['limmag'])
+            det_pos = det & ~isneg
+            det_neg = det & isneg
+            if np.any(det_pos):
+                ax.errorbar(elc['mjd'][det_pos], elc['mag'][det_pos],
+                    yerr=np.abs(elc['magerr'][det_pos]), ls='none', marker=mk,
+                    color=col, ms=7, label='%s %s' % (s.upper(), f))
+            if np.any(det_neg):
+                ax.errorbar(elc['mjd'][det_neg], elc['mag'][det_neg],
+                    yerr=np.abs(elc['magerr'][det_neg]), ls='none', marker='x',
+                    color=col, ms=7,
+                    label=(None if np.any(det_pos) else '%s %s (neg)' % (s.upper(), f)))
+            if np.any(lim):
+                ax.errorbar(elc['mjd'][lim], elc['limmag'][lim], yerr=0.2,
+                    uplims=True, ls='none', marker='v', color=col,
+                    markerfacecolor='none', ms=6, alpha=0.5)
 
 # --- Crossmatch join + predicate builder ------------------------------------
 # INNER JOIN source_fp_stats directly on candid -- confirmed join key. INNER
@@ -2767,31 +2841,7 @@ def _wtpx_render_png(survey, candid):
         ax_ir.legend(handles, labels, fontsize=10)
 
     # -- ZTF/LSST panel from Babamul --
-    for s, nm, elc in ext:
-        mk = EXT_MARKERS[s]
-        isneg = elc.get('isneg', np.zeros(len(elc['mjd']), dtype=bool))
-        for f in np.unique(elc['filt']):
-            sel = (elc['filt'] == f)
-            col = EXT_BAND_COLORS.get((s, str(f)), 'k')
-            det = sel & elc['isdet']
-            lim = sel & ~elc['isdet'] & np.isfinite(elc['limmag'])
-            det_pos = det & ~isneg
-            det_neg = det & isneg
-            if np.any(det_pos):
-                ax_opt.errorbar(elc['mjd'][det_pos], elc['mag'][det_pos],
-                    yerr=np.abs(elc['magerr'][det_pos]), ls='none', marker=mk,
-                    color=col, ms=7, label='%s %s' % (s.upper(), f))
-            if np.any(det_neg):
-                # isdiffpos == False -- negative-flux ('negative') detection,
-                # marked with a cross instead of the normal survey marker.
-                ax_opt.errorbar(elc['mjd'][det_neg], elc['mag'][det_neg],
-                    yerr=np.abs(elc['magerr'][det_neg]), ls='none', marker='x',
-                    color=col, ms=7,
-                    label=(None if np.any(det_pos) else '%s %s (neg)' % (s.upper(), f)))
-            if np.any(lim):
-                ax_opt.errorbar(elc['mjd'][lim], elc['limmag'][lim], yerr=0.2,
-                    uplims=True, ls='none', marker='v', color=col,
-                    markerfacecolor='none', ms=6, alpha=0.5)
+    _plot_ext_photometry(ax_opt, ext)
     ax_opt.set_ylabel('ZTF / LSST mag', fontsize=16)
     ax_opt.set_xlabel('MJD', fontsize=16)
     ax_opt.invert_yaxis()
@@ -2850,14 +2900,14 @@ _lsst_open, _lsst_close = make_pool_adapter('lsst', 'LSST_DSN',
 # template key -> galaxy_crossmatch_matches column (single source of truth
 # for both the SELECT list and lsst_serialize below).
 LSST_FIELD_MAP = [
-    ('objectids', 'objectid'), ('ras', 'ra'), ('decs', 'dec'),
+    ('objectids', 'objectid'), ('surveys', 'survey'), ('ras', 'ra'), ('decs', 'dec'),
     ('first_detected_jds', 'first_detected_jd'), ('last_detected_jds', 'last_detected_jd'),
     ('ndets', 'n_detections'), ('drbs', 'drb'), ('rocks', 'rock'), ('stars', 'star'),
     ('near_brightstars', 'near_brightstar'), ('stationarys', 'stationary'),
     ('peak_mags', 'peak_mag'), ('peak_absmags', 'peak_abs_mag'),
     ('ned_objnames', 'ned_1_objname'), ('ned_zs', 'ned_1_z'),
     ('ned_distmpcs', 'ned_1_distance_mpc'), ('ned_distkpcs', 'ned_1_distance_kpc'),
-    ('ned_distmods', 'ned_1_distmod'),
+    ('ned_distarcsecs', 'ned_1_distance_arcsec'), ('ned_distmods', 'ned_1_distmod'),
 ]
 LSST_COLS = ', '.join(col for _, col in LSST_FIELD_MAP)
 
@@ -2870,13 +2920,16 @@ LSST_SORTS = [
     ('n_detections', '# detections'),
 ]
 
+LSST_NEARBY_GALAXIES_SURVEYS = {'LSST', 'ZTF'}
+
 LSST_NEARBY_GALAXIES_FIELDS = [
     {'kind': 'daterange', 'label': 'Date range (last detected, UTC)',
         'lo': 'datemin', 'hi': 'datemax'},
     {'kind': 'num', 'label': 'Peak abs. mag ≥', 'name': 'minabsmag', 'suffix': 'mag'},
+    {'kind': 'wide', 'label': 'Survey (LSST/ZTF)', 'name': 'survey'},
 ]
 LSST_NEARBY_GALAXIES_DEFAULTS = {'minabsmag': -15.0, 'candlim': 200, 'skipnum': 0,
-    'sb': 'last_detected_jd', 'so': 'desc'}
+    'sb': 'last_detected_jd', 'so': 'desc', 'survey': 'LSST'}
 
 
 def lsst_nearby_galaxies_where(form):
@@ -2886,9 +2939,12 @@ def lsst_nearby_galaxies_where(form):
     # +1 day: a bare date means "through the end of that day".
     jdmax = (Time(datemax).jd + 1.0) if datemax else Time.now().jd
     minabsmag = float(form.get('minabsmag', LSST_NEARBY_GALAXIES_DEFAULTS['minabsmag']))
-    sql = ("survey = 'LSST' AND last_detected_jd >= %s AND last_detected_jd < %s "
+    survey = str(form.get('survey', 'LSST') or 'LSST').strip().upper()
+    if survey not in LSST_NEARBY_GALAXIES_SURVEYS:
+        survey = 'LSST'
+    sql = ('survey = %s AND last_detected_jd >= %s AND last_detected_jd < %s '
         'AND peak_abs_mag IS NOT NULL AND peak_abs_mag >= %s')
-    return sql, [jdmin, jdmax, minabsmag]
+    return sql, [survey, jdmin, jdmax, minabsmag]
 
 
 def run_lsst_scan(form):
@@ -2950,11 +3006,16 @@ def lsst_serialize(rows):
     # ned_1_distmod lining up with the one actually used. Passed via the
     # cutout URL so lsst_candidate_png can draw the right-hand abs-mag axis
     # without a second DB round-trip.
+    # survey rides along the same way as distmod: the table can hold both
+    # LSST- and ZTF-named objectids (per the 'Survey (LSST/ZTF)' filter),
+    # and Babamul 404s if queried with the wrong survey for a given id, so
+    # lsst_candidate_png needs the row's actual survey, not a hardcoded guess.
     cutouts = []
-    for objectid, pm, pam in zip(d['objectids'], d['peak_mags'], d['peak_absmags']):
-        url = '/lsst/cutout/%s.png' % objectid
+    for objectid, survey, pm, pam in zip(
+            d['objectids'], d['surveys'], d['peak_mags'], d['peak_absmags']):
+        url = '/lsst/cutout/%s.png?survey=%s' % (objectid, survey)
         if pm is not None and pam is not None:
-            url += '?distmod=%.6f' % (pm - pam)
+            url += '&distmod=%.6f' % (pm - pam)
         cutouts.append(url)
     d['cutouts'] = cutouts
     return d
@@ -2991,39 +3052,49 @@ _LSST_OBJ_CACHE = {}
 _LSST_OBJ_LOCK = threading.Lock()
 
 
-def lsst_get_object(objectid):
-    """Babamul LsstAlert for this objectId (candidate info, cutouts, and
-    prv_candidates/fp_hists), TTL-cached; stale-on-failure like
-    babamul_get_lightcurve above."""
+def lsst_get_object(objectid, survey='LSST'):
+    """Babamul LsstAlert/ZtfAlert for this objectId (candidate info, cutouts,
+    and prv_candidates/fp_hists), TTL-cached; stale-on-failure like
+    babamul_get_lightcurve above.
+
+    survey must match the actual naming convention of `objectid` -- the
+    nearby-galaxies table now holds both LSST- and ZTF-named rows (per the
+    'Survey (LSST/ZTF)' filter), and querying Babamul with the wrong survey
+    for a given objectid 404s ('Resource not found: /surveys/LSST/objects/
+    ZTF...'). Callers get this from the row's own `survey` column (threaded
+    through via the cutout URL), not by guessing from the id's shape.
+    """
+    survey = (survey or 'LSST').strip().upper()
+    key = (survey, objectid)
     now = time.time()
     with _LSST_OBJ_LOCK:
-        hit = _LSST_OBJ_CACHE.get(objectid)
+        hit = _LSST_OBJ_CACHE.get(key)
         if hit and now - hit[0] < LSST_OBJ_TTL:
             return hit[1]
     try:
-        obj = get_object('LSST', objectid)
+        obj = get_object(survey, objectid)
         # get_object's /objects/{id} response doesn't always inline the (large)
-        # cutout blobs -- LsstAlert.cutoutScience/Template/Difference can come
-        # back None even though the alert has cutouts. get_cutouts() is the
-        # model's own lazy-fetch for that (a separate /cutouts?candid= call,
-        # keyed by candid not objectId), and it mutates obj in place, so the
-        # cached copy stays fully populated for later hits too. Best-effort:
-        # a broker hiccup here shouldn't blank out the rest of the object.
+        # cutout blobs -- cutoutScience/Template/Difference can come back None
+        # even though the alert has cutouts. get_cutouts() is the model's own
+        # lazy-fetch for that (a separate /cutouts?candid= call, keyed by
+        # candid not objectId), and it mutates obj in place, so the cached
+        # copy stays fully populated for later hits too. Best-effort: a
+        # broker hiccup here shouldn't blank out the rest of the object.
         if obj.cutoutScience is None or obj.cutoutTemplate is None or obj.cutoutDifference is None:
             try:
                 obj.get_cutouts()
             except Exception as e:
                 logging.getLogger(__name__).warning(
-                    'babamul get_cutouts LSST/%s (candid=%s) failed: %s',
-                    objectid, getattr(obj, 'candid', None), e)
+                    'babamul get_cutouts %s/%s (candid=%s) failed: %s',
+                    survey, objectid, getattr(obj, 'candid', None), e)
     except Exception as e:
-        logging.getLogger(__name__).warning('babamul get_object LSST/%s failed: %s',
-            objectid, e)
+        logging.getLogger(__name__).warning('babamul get_object %s/%s failed: %s',
+            survey, objectid, e)
         with _LSST_OBJ_LOCK:
-            hit = _LSST_OBJ_CACHE.get(objectid)
+            hit = _LSST_OBJ_CACHE.get(key)
         return hit[1] if hit else None
     with _LSST_OBJ_LOCK:
-        _LSST_OBJ_CACHE[objectid] = (now, obj)
+        _LSST_OBJ_CACHE[key] = (now, obj)
     return obj
 
 
@@ -3039,19 +3110,32 @@ def _lsst_decode_cutout(blob):
     return np.asarray(data, dtype=float)
 
 
-def lsst_candidate_png(objectid, distmod=None):
+def lsst_candidate_png(objectid, distmod=None, survey='LSST'):
     """Science/Template/Difference cutouts + a light-curve panel, straight
     to PNG bytes. Cutouts come from the cached Babamul object; the light
-    curve reuses babamul_get_lightcurve (WTPX section above) so detection/
-    limit classification stays identical to the ZTF/LSST panel there.
+    curve uses babamul_lightcurves_from_object on that SAME cached object,
+    which also surfaces any Babamul-crossmatched counterpart survey via
+    obj.survey_matches -- no second API call, no re-xmatching on our end
+    (previously this called babamul_get_lightcurve('lsst', objectid)
+    separately, which both re-fetched the object and only ever returned
+    LSST's own photometry, silently dropping any crossmatched data Babamul
+    had already attached).
+
+    survey: 'LSST' | 'ZTF' -- which survey `objectid` actually belongs to
+    (the nearby-galaxies table can hold either, per the survey filter; the
+    id's naming convention differs so this must come from the row's own
+    `survey` column, not be guessed here). Passed through to
+    babamul_lightcurves_from_object so it tags the primary curve correctly
+    and looks for the crossmatched counterpart on the other side.
 
     distmod (mag - abs_mag for this object, from lsst_serialize) draws a
     right-hand absolute-magnitude axis alongside the usual apparent-mag one
     -- LSST nearby-galaxies tab only, not the WTPX crossmatch panel."""
-    obj = lsst_get_object(objectid)
+    survey = (survey or 'LSST').strip().upper()
+    obj = lsst_get_object(objectid, survey)
     if obj is None:
         raise KeyError(objectid)
-    elc = babamul_get_lightcurve('lsst', objectid)
+    ext = babamul_lightcurves_from_object(obj, survey.lower())
 
     fig = Figure(figsize=(10, 8))
     from matplotlib.gridspec import GridSpec
@@ -3071,25 +3155,15 @@ def lsst_candidate_png(objectid, distmod=None):
                 a.imshow(img, cmap='gray', vmin=med - std, vmax=med + 5 * std, origin='lower')
             except Exception as e:
                 logging.getLogger(__name__).warning(
-                    'LSST %s cutout decode failed for %s: %s', ttl, objectid, e)
+                    '%s %s cutout decode failed for %s: %s', survey, ttl, objectid, e)
                 a.text(0.5, 0.5, 'cutout decode failed', ha='center', color='0.5',
                     transform=a.transAxes)
             a.set_xticks([]); a.set_yticks([])
         a.set_title(ttl, fontsize=13)
 
     ax = fig.add_subplot(gs[1, :])
-    if elc is not None and len(elc['mjd']):
-        for f in np.unique(elc['filt']):
-            col = EXT_BAND_COLORS.get(('lsst', str(f)), 'k')
-            sel = (elc['filt'] == f)
-            det = sel & elc['isdet']
-            lim = sel & ~elc['isdet'] & np.isfinite(elc['limmag'])
-            if np.any(det):
-                ax.errorbar(elc['mjd'][det], elc['mag'][det], yerr=np.abs(elc['magerr'][det]),
-                    ls='none', marker='o', color=col, ms=7, label=str(f))
-            if np.any(lim):
-                ax.errorbar(elc['mjd'][lim], elc['limmag'][lim], yerr=0.2, uplims=True,
-                    ls='none', marker='v', color=col, markerfacecolor='none', ms=6, alpha=0.5)
+    if ext:
+        _plot_ext_photometry(ax, ext)
         ax.legend(fontsize=9)
     else:
         ax.text(0.5, 0.5, 'no broker photometry available', transform=ax.transAxes,
@@ -3108,6 +3182,84 @@ def lsst_candidate_png(objectid, distmod=None):
     buf = io.BytesIO()
     fig.savefig(buf, format='png', dpi=80)
     return buf.getvalue()
+
+
+# --- LSST/ZTF nearby-galaxies -> TOM save -----------------------------------
+# Button on each nearby-galaxies card ('Tom') POSTs to /lsst/tom_save
+# (app.py). Unlike NEOWISE/PRIME (one fixed group), the TOM group here is
+# the row's own survey ('ZTF' or 'LSST'), and the target list is always
+# <survey>_neargal_subluminous (lowercase survey) -- both driven by the same
+# `survey` field the cutout/babamul plumbing above already threads through.
+# Group ids come from LSST_TOM_GROUP_IDS (JSON: {"LSST": <id>, "ZTF": <id>}),
+# since (unlike NEOWISE_TOM_GROUP_ID/PRIME_TOM_GROUP_ID) there are two
+# distinct groups here, not one.
+try:
+    LSST_TOM_GROUP_IDS = _json.loads(os.environ.get('LSST_TOM_GROUP_IDS', '{}'))
+except Exception:
+    LSST_TOM_GROUP_IDS = {}
+if not (TOM_BASE_URL and TOM_TOKEN and LSST_TOM_GROUP_IDS):
+    logging.getLogger(__name__).warning(
+        'LSST/ZTF TOM upload not fully configured (TOM_BASE_URL/TOM_TOKEN/'
+        'LSST_TOM_GROUP_IDS); buttons will 400/502')
+
+def lsst_tom_listname(survey):
+    return '%s_neargal_subluminous' % survey.strip().lower()
+
+def lsst_tom_get_or_create_target(objectid, ra, dec, survey):
+    """Return (target_id, created_bool); raises on TOM failure. Group =
+    survey ('ZTF'/'LSST'); target list = <survey>_neargal_subluminous.
+    Reuses _tom_ensure_in_list (PRIME TOM upload section above) so a source
+    already in TOM under some other group/list still gets added to this
+    tab's list, not just returned as-is."""
+    survey = (survey or 'LSST').strip().upper()
+    listname = lsst_tom_listname(survey)
+    r = requests.get('%s/api/targets/' % TOM_BASE_URL, params={'name': objectid},
+                     headers=_TOM_HDRS, timeout=30, verify=False)
+    if r.status_code == 200 and r.json().get('results'):
+        target = r.json()['results'][0]
+        _tom_ensure_in_list(target, listname)
+        return int(target['id']), False
+    gid = LSST_TOM_GROUP_IDS.get(survey)
+    if gid is None:
+        raise RuntimeError('No TOM group id configured for survey %r '
+            '(set LSST_TOM_GROUP_IDS)' % survey)
+    r = requests.post('%s/api/targets/' % TOM_BASE_URL, headers=_TOM_HDRS,
+                      timeout=30, verify=False,
+                      json={'name': objectid, 'type': 'SIDEREAL',
+                            'ra': float(ra), 'dec': float(dec),
+                            'groups': [{'id': int(gid), 'name': survey}],
+                            'target_lists': [{'name': listname}]})
+    if r.status_code != 201:
+        raise RuntimeError('TOM target create failed %d: %s'
+                           % (r.status_code, r.text[:200]))
+    return int(r.json()['id']), True
+
+def lsst_tom_upload_photometry(target_id, objectid, survey):
+    """Positive-detection Babamul photometry (this object's own survey, plus
+    any Babamul-crossmatched counterpart via survey_matches) -> TOM
+    reduceddatums. Background thread; reuses lsst_get_object's cache and
+    _neowise_tom_post (a generic reduceddatums POST despite the name --
+    shared with the NEOWISE uploader above)."""
+    survey = (survey or 'LSST').strip().upper()
+    obj = lsst_get_object(objectid, survey)
+    if obj is None:
+        logging.getLogger(__name__).warning(
+            'LSST/ZTF TOM phot: could not fetch %s/%s for upload', survey, objectid)
+        return
+    ext = babamul_lightcurves_from_object(obj, survey.lower())
+    n_ok = n_fail = 0
+    for s, nm, elc in ext:
+        isneg = elc.get('isneg', np.zeros(len(elc['mjd']), dtype=bool))
+        pos_det = elc['isdet'] & ~isneg
+        for j in np.nonzero(pos_det)[0]:
+            value = {'magnitude': float(elc['mag'][j]),
+                     'error': float(abs(elc['magerr'][j])),
+                     'filter': '%s_%s' % (s, elc['filt'][j])}
+            ok = _neowise_tom_post(target_id, elc['mjd'][j], 'photometry', value)
+            n_ok += ok; n_fail += (not ok)
+    logging.getLogger(__name__).info(
+        'LSST/ZTF TOM phot %s/%s -> target %s: %d ok, %d failed',
+        survey, objectid, target_id, n_ok, n_fail)
 # <<< LSST nearby-galaxies scan
 
 

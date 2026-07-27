@@ -290,23 +290,25 @@ def lsst_nearby_galaxies():
         server=socket.gethostname(), timenow=now_str(), **ctx)
 
 @lru_cache(maxsize=1024)
-def _cached_lsst_cutout(objectid, distmod, day):
-    return surveys.lsst_candidate_png(objectid, distmod=distmod)
+def _cached_lsst_cutout(objectid, distmod, survey, day):
+    return surveys.lsst_candidate_png(objectid, distmod=distmod, survey=survey)
 
 @app.route('/lsst/cutout/<objectid>.png')
 @login_required
 def lsst_cutout(objectid):
-    # distmod (mag - abs_mag) rides along from the card's cutout URL (see
-    # lsst_serialize) so the light-curve panel can draw a right-hand
-    # absolute-magnitude axis without a second DB round-trip here.
+    # distmod (mag - abs_mag) and survey both ride along from the card's
+    # cutout URL (see lsst_serialize) -- survey because the table can hold
+    # both LSST- and ZTF-named objectids (per the 'Survey (LSST/ZTF)'
+    # filter) and Babamul 404s if queried with the wrong one for a given id.
     distmod = request.args.get('distmod', type=float)
+    survey = request.args.get('survey', 'LSST')
     day = _render_day()
-    etag = '"lsst-%s-%s-%s-%s"' % (objectid, distmod, CUTOUT_RENDER_VERSION, day)
+    etag = '"lsst-%s-%s-%s-%s-%s"' % (objectid, distmod, survey, CUTOUT_RENDER_VERSION, day)
     headers = {'Cache-Control': 'private, max-age=0, must-revalidate', 'ETag': etag}
     if request.headers.get('If-None-Match') == etag:
         return Response(status=304, headers=headers)
     try:
-        png = _cached_lsst_cutout(objectid, distmod, day)
+        png = _cached_lsst_cutout(objectid, distmod, survey, day)
     except KeyError:
         abort(404)
     return Response(png, mimetype='image/png', headers=headers)
@@ -610,6 +612,32 @@ def wtp_tom_save():
                      args=(tid, ra, dec, candid, scan_name), daemon=True).start()
     return render_template('get_tom.html', sourcename=name, created=created,
                            group=_s.NEOWISE_TOM_LISTS[scan_name],
+                           tom_url=_s.TOM_BASE_URL, target_id=tid)
+
+
+# ---------------------------------------------------------------------------
+# LSST/ZTF nearby-galaxies -> TOM save
+# Group = the row's own survey ('ZTF' or 'LSST'); target list is always
+# <survey>_neargal_subluminous. See surveys.lsst_tom_get_or_create_target.
+# ---------------------------------------------------------------------------
+@app.route('/lsst/tom_save', methods=['POST'])
+@login_required
+def lsst_tom_save():
+    import threading
+    import surveys as _s
+    objectid = request.form['objectid']
+    survey = request.form.get('survey', 'LSST')
+    ra = float(request.form['ra'])
+    dec = float(request.form['dec'])
+    try:
+        tid, created = _s.lsst_tom_get_or_create_target(objectid, ra, dec, survey)
+    except Exception as e:
+        app.logger.exception('LSST/ZTF TOM save failed for %s', objectid)
+        return 'TOM save failed: %s' % e, 502
+    threading.Thread(target=_s.lsst_tom_upload_photometry,
+                     args=(tid, objectid, survey), daemon=True).start()
+    return render_template('get_tom.html', sourcename=objectid, created=created,
+                           group=_s.lsst_tom_listname(survey),
                            tom_url=_s.TOM_BASE_URL, target_id=tid)
 
 
