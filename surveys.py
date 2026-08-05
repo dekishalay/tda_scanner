@@ -2661,8 +2661,8 @@ WTPX_JOIN = 'INNER JOIN source_fp_stats xm ON xm.candid = cand.candid'
 WTPX_EXTRA = [('ztfnames', 'xm.ztfname'), ('lsstnames', 'xm.lsstname')]
 
 # Peak-to-peak / amplitude-from-nondetection measurements in source_fp_stats,
-# split into diff- and stack-image groups for the 'Min. diff mag' / 'Min.
-# stack mag' filters -- each group true if ANY of its 4 columns exceeds its
+# split into diff- and stack-image groups for the 'Min. diff amp' / 'Min.
+# stack amp' filters -- each group true if ANY of its 4 columns exceeds its
 # own form threshold, and the two groups are AND'd together. NaN is a real
 # stored float value in this table (not SQL NULL), so it must be excluded
 # explicitly: Postgres treats NaN as greater than every other float, so an
@@ -2685,7 +2685,7 @@ def wtp_xmatch(form):
     brd, brm = _wtp_f(form, 'brdistlim'), _wtp_f(form, 'brmaglim')
     sql = ['abs(f.gallat) >= %s AND abs(f.gallat) < %s '
         'AND cand.epochid = %s AND cand.rbscore >= %s AND cand.rbscore <= %s '
-        'AND cand.nmatches >= %s AND cand.scorr_peak >= %s AND cand.ispos = 1 '
+        'AND xm.diff_ndethist >= %s AND cand.scorr_peak >= %s AND cand.ispos = 1 '
         'AND cand.distnearbrstar > %s '
         'AND (cand.wdist1 > %s OR cand.w1mag1 > %s) AND (cand.wdist2 > %s OR cand.w1mag2 > %s) '
         'AND (cand.wdist3 > %s OR cand.w1mag3 > %s)']
@@ -2700,7 +2700,7 @@ def wtp_xmatch(form):
         'lsst': 'xm.lsstname IS NOT NULL',
         'both': 'xm.ztfname IS NOT NULL AND xm.lsstname IS NOT NULL',
     }.get(req, '(xm.ztfname IS NOT NULL OR xm.lsstname IS NOT NULL)'))
-    # Min. diff mag / Min. stack mag: true if any of the diff group's 4
+    # Min. diff amp / Min. stack amp: true if any of the diff group's 4
     # ptp-or-amplitude measures exceeds mindiffmag (and isn't NaN), AND
     # likewise for the stack group against minstackmag.
     mindiff = _wtp_f(form, 'mindiffmag')
@@ -2709,20 +2709,31 @@ def wtp_xmatch(form):
         sql.append('(%s)' % ' OR '.join(
             "(xm.%s > %%s AND xm.%s != 'NaN')" % (c, c) for c in cols))
         p += [thresh] * len(cols)
+    # Peak mag brighter than: true if any of the diff/stack w1/w2 minimum
+    # psfmag measures is brighter than (i.e. numerically less than) the
+    # threshold. NaN comparisons via '<' are always false in Postgres, so
+    # NaN rows are excluded without an explicit guard (unlike the '>' checks
+    # above).
+    peakmaglim = _wtp_f(form, 'peakmaglim')
+    sql.append('(xm.diff_w1_psfmag_min < %s OR xm.diff_w2_psfmag_min < %s OR '
+        'xm.stack_w1_psfmag_min < %s OR xm.stack_w2_psfmag_min < %s)')
+    p += [peakmaglim] * 4
     return ' AND '.join(sql), p
 
 WTPX_DEFAULTS = {
     # hostless-tab defaults (values mirror app.py's defhostless) + xmreq
     'rbscorelow': 0.1, 'rbscorehigh': 1.0, 'nmatches': 2,
-    'gallimlow': 0.0, 'gallimhigh': 10.0,
+    'gallimlow': 0.0, 'gallimhigh': 20.0,
     'brdistlim': 10.0, 'brmaglim': 7.0,
     'scorrpeak': 10.0, 'scanep': 10,
     'skipnum': 0, 'xmreq': 'either', 'mindiffmag': 3.0, 'minstackmag': 1.0,
+    'peakmaglim': 20.0,
 }
 
 _F_XMATCH = [f for f in _F_BASE if f.get('lo') != 'agelowlim'] + [
-    {'kind': 'num', 'label': 'Min. diff mag', 'name': 'mindiffmag', 'suffix': 'mag'},
-    {'kind': 'num', 'label': 'Min. stack mag', 'name': 'minstackmag', 'suffix': 'mag'},
+    {'kind': 'num', 'label': 'Min. diff amp', 'name': 'mindiffmag', 'suffix': 'mag'},
+    {'kind': 'num', 'label': 'Min. stack amp', 'name': 'minstackmag', 'suffix': 'mag'},
+    {'kind': 'num', 'label': 'Peak mag brighter than', 'name': 'peakmaglim', 'suffix': 'mag'},
     _F_BR,
     {'kind': 'wide', 'label': 'Require xmatch (either/ztf/lsst/both)', 'name': 'xmreq'},
 ]
