@@ -4,6 +4,7 @@ Requires: surveys.py alongside this file, templates/ and static/ populated.
 """
 import os
 import io
+import argparse
 import gzip
 import json
 import socket
@@ -882,7 +883,11 @@ def _cli():
 
 if __name__ == '__main__':
     if not _cli():
-        app.run(host='127.0.0.1', port=5000, threaded=True, debug=False)
+        parser = argparse.ArgumentParser(description='Run the web app.')
+        parser.add_argument('--port', type=int, default=5000,
+                            help='port to listen on (default: %(default)s)')
+        args = parser.parse_args()
+        app.run(host='127.0.0.1', port=args.port, threaded=True, debug=False)
 
 # [patch] wtp-bugfix-20260717 applied
 

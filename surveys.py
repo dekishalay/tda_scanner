@@ -240,8 +240,8 @@ def _build_figure(survey, cand, lc, lims, name, cut, fp=None):
 		fmjd = np.asarray(fp['mjd']); fbid = np.asarray(fp['bandid'])
 		fmag = np.asarray(fp['mag']); fmagerr = np.asarray(fp['magerr'])
 		flim = np.asarray(fp['limmag']); fdet = np.asarray(fp['isdet'], dtype=bool)
-		fsmag = np.asarray(fp.get('smag', [])); fsmagerr = np.asarray(fp.get('smagerr', []))
-		fsdet = np.asarray(fp.get('sisdet', []), dtype=bool)
+		fsmag = np.asarray(fp.get('smag', [])); fsmagerr = np.asarray(fp.get('smagerr_plot', []))
+		fsdet = np.asarray(fp.get('sisdet_plot', []), dtype=bool)
 	else:
 		fmjd = fbid = fmag = fmagerr = flim = fdet = np.array([])
 		fsmag = fsmagerr = np.array([]); fsdet = np.array([], dtype=bool)
@@ -604,7 +604,8 @@ def wtp_fetch_forced(cur, cand):
 		return None
 	cur.execute('SELECT mjd, bandid, forcediffimflux, forcediffimfluxunc, '
 		'forcediffmagpsf, forcediffsigmapsf, diffmaglim, '
-		'forcestackimflux, forcestackimfluxunc, forcestackmagpsf, forcestacksigmapsf '
+		'forcestackimflux, forcestackimfluxunc, forcestackimfluxstaterr, '
+		'forcestackmagpsf, forcestacksigmapsf '
 		'FROM forced_photometry '
 		'WHERE sourceid = %s ORDER BY mjd ASC;', (r['wtpid'],))
 	out = cur.fetchall()
@@ -620,11 +621,21 @@ def wtp_fetch_forced(cur, cand):
 	with np.errstate(invalid='ignore', divide='ignore'):
 		ssnr = np.where(sfunc > 0, sflux / sfunc, np.nan)
 	sisdet = np.isfinite(ssnr) & (ssnr >= FP_SNR_THRESH) & np.isfinite(smag) & (smag > 0)
+	# Plot-only stack detection on the statistical error: forcestackimfluxunc
+	# carries a large crowding/background term that is common to every epoch,
+	# hiding well-measured sources in dense fields. sisdet (TOM upload) keeps unc.
+	sstaterr = _farr(out, 'forcestackimfluxstaterr')
+	with np.errstate(invalid='ignore', divide='ignore'):
+		ssnr_stat = np.where(sstaterr > 0, sflux / sstaterr, np.nan)
+	sisdet_plot = np.isfinite(ssnr_stat) & (ssnr_stat >= FP_SNR_THRESH) & np.isfinite(smag) & (smag > 0)
+	with np.errstate(invalid='ignore', divide='ignore'):
+		smagerr_plot = 1.0857 / ssnr_stat
 	return {'mjd': _farr(out, 'mjd'),
 		'bandid': np.array([o['bandid'] for o in out]),
 		'mag': mag, 'magerr': _farr(out, 'forcediffsigmapsf'),
 		'limmag': _farr(out, 'diffmaglim'), 'isdet': isdet,
-		'smag': smag, 'smagerr': _farr(out, 'forcestacksigmapsf'), 'sisdet': sisdet}
+		'smag': smag, 'smagerr': _farr(out, 'forcestacksigmapsf'), 'sisdet': sisdet,
+		'sisdet_plot': sisdet_plot, 'smagerr_plot': smagerr_plot}
 
 # Batched name lookup: nearest sourcenames entry within the match radius,
 # attached per candidate by run_candidate_query (column alias names_raw).
@@ -1637,6 +1648,8 @@ NEOWISE_TOM_LISTS = {
     'm31': 'neowise_m31',
     'yso': 'neowise_yso',
     'xmatch': 'neowise_ztf_lsst',
+    'recurring': 'neowise_recurring',
+    'recurring_xmatch': 'neowise_recurring_ztf',
 }
 
 
@@ -1685,7 +1698,7 @@ def neowise_tom_upload_photometry(target_id, ra, dec, candid=None, scan_name=Non
     try:
         fp = wtp_fetch_forced(cur, {'ra': ra, 'dec': dec})
         ext = None
-        if scan_name == 'xmatch' and candid is not None:
+        if scan_name in ('xmatch', 'recurring_xmatch') and candid is not None:
             ext = _wtpx_ext_names(cur, {'candid': candid})
     finally:
         _wtp_close(conn, cur)
@@ -2683,7 +2696,10 @@ def wtp_xmatch(form):
     # this tab inner-joins source_fp_stats, which has columns of the same
     # names (unqualified refs are ambiguous there).
     brd, brm = _wtp_f(form, 'brdistlim'), _wtp_f(form, 'brmaglim')
-    sql = ['abs(f.gallat) >= %s AND abs(f.gallat) < %s '
+    # Galactic latitude of the source itself (xm.gal_b), not the unWISE
+    # field centre (f.gallat) -- fields span ~1.5 deg, so the field-centre
+    # cut misplaces sources near the limits. Matches wtp_recurring.
+    sql = ['abs(xm.gal_b) >= %s AND abs(xm.gal_b) < %s '
         'AND cand.epochid = %s AND cand.rbscore >= %s AND cand.rbscore <= %s '
         'AND xm.diff_ndethist >= %s AND cand.scorr_peak >= %s AND cand.ispos = 1 '
         'AND cand.distnearbrstar > %s '
@@ -2738,6 +2754,58 @@ _F_XMATCH = [f for f in _F_BASE if f.get('lo') != 'agelowlim'] + [
     {'kind': 'wide', 'label': 'Require xmatch (either/ztf/lsst/both)', 'name': 'xmreq'},
 ]
 
+# --- Recurring outbursts scan -----------------------------------------------
+# Sources with repeated outbursts in BOTH diff and stack forced photometry
+# (num_outbursts, keyed by candid like source_fp_stats). Amplitude test per
+# band: if the source is detected in quiescence on the stack images, use the
+# stack outburst amplitude; otherwise use the diff amplitude vs the limit.
+# Outburst columns are left unqualified (as in the reference query) -- they
+# are unique across the joined tables. NaN guards as in wtp_xmatch: NaN
+# compares greater than every float in Postgres.
+WTPR_JOIN = WTPX_JOIN + ' INNER JOIN num_outbursts nob ON nob.candid = cand.candid'
+
+def wtp_recurring(form):
+    sdm, ddm = _wtp_f(form, 'stackdmag'), _wtp_f(form, 'diffdmag')
+    qwd = _wtp_f(form, 'qwdist')
+    sql = ['diff_n_outbursts >= %s AND stack_n_outbursts >= %s',
+        'cand.rbscore > %s AND abs(xm.gal_b) >= %s AND abs(xm.gal_b) < %s']
+    p = [_wtp_i(form, 'mindiffnob'), _wtp_i(form, 'minstacknob'),
+        _wtp_f(form, 'rbscorelow'), _wtp_f(form, 'gallimlow'), _wtp_f(form, 'gallimhigh')]
+    amp = []
+    for b in ('w1', 'w2'):
+        amp.append("(stack_quiescent_detected_%s = true AND stack_max_outburst_dmag_%s > %%s "
+            "AND stack_max_outburst_dmag_%s != 'NaN' AND cand.wdist1 < %%s)" % (b, b, b))
+        p += [sdm, qwd]
+    for b in ('w1', 'w2'):
+        amp.append("((stack_quiescent_detected_%s = false OR cand.wdist1 >= %%s) "
+            "AND diff_max_outburst_dmag_lim_%s > %%s "
+            "AND diff_max_outburst_dmag_lim_%s != 'NaN')" % (b, b, b))
+        p += [qwd, ddm]
+    sql.append('(%s)' % ' OR '.join(amp))
+    return ' AND '.join(sql), p
+
+WTPR_DEFAULTS = {
+    'mindiffnob': 2, 'minstacknob': 2, 'stackdmag': 3.0, 'diffdmag': 3.0, 'qwdist': 1.0,
+    'rbscorelow': 0.01, 'gallimlow': 0.0, 'gallimhigh': 20.0, 'skipnum': 0,
+}
+
+_F_RECURRING = [
+    {'kind': 'num', 'label': 'Diff outbursts ≥', 'name': 'mindiffnob'},
+    {'kind': 'num', 'label': 'Stack outbursts ≥', 'name': 'minstacknob'},
+    {'kind': 'num', 'label': 'Stack amp > (quiescent detected)', 'name': 'stackdmag', 'suffix': 'mag'},
+    {'kind': 'num', 'label': '\u2026and AllWISE dist (wdist1) <', 'name': 'qwdist', 'suffix': '\u2033'},
+    {'kind': 'num', 'label': 'Diff amp > (quiescent undetected or wdist1 \u2265 cut)', 'name': 'diffdmag', 'suffix': 'mag'},
+    {'kind': 'num', 'label': 'RB score >', 'name': 'rbscorelow'},
+    {'kind': 'range', 'label': '|Gal. lat|', 'lo': 'gallimlow', 'hi': 'gallimhigh', 'suffix': '°'},
+]
+
+# --- Recurring outbursts + ZTF crossmatch scan --------------------------------
+# Same logic as wtp_recurring, additionally requiring a ZTF crossmatch.
+# WTPR_JOIN already inner-joins source_fp_stats as xm.
+def wtp_recurring_xmatch(form):
+    where, p = wtp_recurring(form)
+    return where + ' AND xm.ztfname IS NOT NULL', p
+
 # --- Pseudo-survey registration ---------------------------------------------
 WTPX = _dc.replace(WTP, key='wtpx', label='NEOWISE x ZTF/LSST',
     scans={
@@ -2746,6 +2814,16 @@ WTPX = _dc.replace(WTP, key='wtpx', label='NEOWISE x ZTF/LSST',
             'defaults': WTPX_DEFAULTS,
             'title': 'NEOWISE transients crossmatched to ZTF / LSST',
             'fields': _F_XMATCH},
+        'recurring': {'template': 'scan.html', 'builder': wtp_recurring,
+            'join': lambda f: (WTPR_JOIN, []), 'extra': WTPX_EXTRA,
+            'defaults': WTPR_DEFAULTS,
+            'title': 'Recurring outbursts',
+            'fields': _F_RECURRING},
+        'recurring_xmatch': {'template': 'scan.html', 'builder': wtp_recurring_xmatch,
+            'join': lambda f: (WTPR_JOIN, []), 'extra': WTPX_EXTRA,
+            'defaults': WTPR_DEFAULTS,
+            'title': 'Recurring outbursts with ZTF crossmatch',
+            'fields': _F_RECURRING},
     })
 SURVEYS[WTPX.key] = WTPX
 
@@ -2810,8 +2888,8 @@ def _wtpx_render_png(survey, candid):
     has_fp = bool(fp and len(fp['mjd']))
     cand_alpha = 0.3 if has_fp else 1.0
     fsmag = np.asarray(fp.get('smag', [])) if has_fp else np.array([])
-    fsmagerr = np.asarray(fp.get('smagerr', [])) if has_fp else np.array([])
-    fsdet = np.asarray(fp.get('sisdet', []), dtype=bool) if has_fp else np.array([], dtype=bool)
+    fsmagerr = np.asarray(fp.get('smagerr_plot', [])) if has_fp else np.array([])
+    fsdet = np.asarray(fp.get('sisdet_plot', []), dtype=bool) if has_fp else np.array([], dtype=bool)
     for b in survey.bands:
         d = (lc['bandid'] == b.id)
         if np.any(d):
